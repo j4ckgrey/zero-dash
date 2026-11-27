@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>car_link</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px system-ui, sans-serif; overflow: hidden; }
+  /* panes on top, the bar along the bottom; fixed: nothing can scroll the bar away */
+  #wrap { display: flex; flex-direction: column; position: fixed; inset: 0; }
+  #bar { order: 1; height: 64px; flex: none; display: flex; flex-direction: row; justify-content: flex-start;
+         align-items: center; gap: 8px; padding: 8px; box-sizing: border-box; background: #111; }
+  #bar button { width: 56px; height: 48px; border: 0; border-radius: 10px; background: #222; color: #eee; font-size: 20px; }
+  #bar button:active { background: #0af; }
+  /* overflow hidden: the closed launcher waits below the stage and must not show over the bar */
+  #stage { flex: 1; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; }
+  /* panes side by side, all the same height; client.js sizes them so the row fits the stage in
+     both width and height (never cropped) */
+  #panes { display: flex; gap: 6px; align-items: center; justify-content: center; }
+  .pane { flex: none; border-radius: 10px; overflow: hidden; }
+  .pane canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  /* launcher: slides up from the bottom of the stage */
+  /* car launcher: only apps made for the car (the phone filters them), grouped, big targets, no typing */
+  #drawer { position: absolute; left: 0; right: 0; bottom: 0; max-height: 80%; background: #111e; backdrop-filter: blur(12px);
+            border-radius: 18px 18px 0 0; transform: translateY(105%); transition: transform .25s ease; display: flex;
+            flex-direction: column; padding: 14px 16px 0; box-sizing: border-box; z-index: 5; }
+  #drawer.open { transform: none; }
+  #appgrid { overflow-y: auto; padding: 4px 0 18px; }
+  .group h3 { margin: 10px 4px 6px; font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: #8a8f98; }
+  .apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; }
+  .app { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 4px; border-radius: 16px; cursor: pointer; }
+  .app:active { background: #0af3; }
+  .app img { width: 72px; height: 72px; }
+  .app span { font-size: 15px; text-align: center; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000c; font-size: 22px; }
+  /* the picture fades in once the first frame is decoded (and out while reconnecting) */
+  #panes { opacity: 0; transition: opacity .35s ease; }
+  body.live #panes { opacity: 1; }
+  #stats { position: absolute; right: 8px; bottom: 6px; font: 11px monospace; color: #6a6; }
+  /* dash mode: the phone draws bar, drawer and corners into the video; we only show it */
+  body.dash #bar, body.dash #drawer { display: none; }
+  body.dash .pane { border-radius: 0; }
+  body.dash #stats { top: 4px; bottom: auto; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="bar">
+    <button id="launch" title="Apps: start one in the focused pane">▦</button>
+  </div>
+  <div id="stage">
+    <div id="panes"></div>
+    <div id="drawer"><div id="appgrid"></div></div>
+    <div id="overlay">Tap to connect</div>
+    <div id="stats"></div>
+  </div>
+</div>
+<script src="client.js"></script>
+</body>
+</html>

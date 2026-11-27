@@ -1,0 +1,849 @@
+diff --git a/server/src/main/java/com/genymobile/scrcpy/KeepAwake.java b/server/src/main/java/com/genymobile/scrcpy/KeepAwake.java
+new file mode 100644
+index 0000000..815eafe
+--- /dev/null
++++ b/server/src/main/java/com/genymobile/scrcpy/KeepAwake.java
+@@ -0,0 +1,218 @@
++package com.genymobile.scrcpy;
++
++import com.genymobile.scrcpy.device.Device;
++import com.genymobile.scrcpy.util.Ln;
++
++import com.genymobile.scrcpy.wrappers.ServiceManager;
++
++import android.content.Context;
++import android.os.IBinder;
++import android.os.PowerManager;
++import android.os.SystemClock;
++import android.view.KeyEvent;
++
++/**
++ * car_link: keep_awake (2026-10-25, the glasses' phone windows) — the phone's power while windows are open, run by the ONE
++ * server that lives exactly that long (the audio server).
++ *
++ * ⛔ A sleeping phone sleeps the hidden screens with it: their apps pause, nothing is encoded. A wake lock tied to the
++ * hidden screen's display did not help on HyperOS / Android 17: the display landed in the phone's own power group
++ * (powerGroupId 0) whatever its flags. So the whole phone is kept awake.
++ * ⛔ AND ITS PANEL MUST STAY POWERED: with display 0's power mode OFF (scrcpy's "turn screen off") the hidden screens stop
++ * drawing too (measured 10-25 20:51: 0 fps panel off, frames again at power mode ON). So the panel is DARKENED — its
++ * backlight off (SurfaceControl.setDisplayBrightness -1, re-applied every tick: the system resets it) — while it is locked:
++ * <ul>
++ *   <li>asleep (at the start, or the wearer pressed power): woken — at the start the panel goes off at once; after a power
++ *   press the lock screen shows as usual and goes dark again {@link #LOCK_SCREEN_MS} later if nobody unlocked</li>
++ *   <li>unlocked: somebody is using the phone — hands off</li>
++ *   <li>at the end, still locked: the phone is put back to sleep (no lit screen when the last window closes)</li>
++ * </ul>
++ */
++public final class KeepAwake {
++    private static final long LOCK_SCREEN_MS = 10_000, TICK_MS = 500;
++
++    private static volatile boolean running;
++    private static Thread thread;
++    private static PowerManager.WakeLock lock;
++
++    /*
++     * ⭐ 10-26 (Pixel 7 Pro, measured with orbit_src/tools/phone_apps/vdm/RateProbe): the PANEL must be ON for 120 — not for the
++     * hidden screens (SurfaceFlinger composes a virtual device's display at 120 even with the panel off) but for the APPS' clock:
++     * Choreographer ticks at the panel's rate while it is on, at SurfaceFlinger's synthetic 16 ms (~62 Hz) while it is off, 30 in
++     * doze. And the panel must be PINNED at the glasses' rate (Settings.System peak/min_refresh_rate), else the static lock screen
++     * idles it to 60 and every app with it. The wearer's own values are put back when the last window closes.
++     */
++    private static float pinHz;
++    private static String origPeak, origMin;
++
++    public static void setPinnedRefreshRate(float hz) {
++        pinHz = hz;
++    }
++
++    private static String setting(String... args) {
++        try {
++            String[] cmd = new String[args.length + 1];
++            cmd[0] = "settings";
++            System.arraycopy(args, 0, cmd, 1, args.length);
++            Process p = Runtime.getRuntime().exec(cmd);
++            String line = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream())).readLine();
++            p.waitFor();
++            return line == null ? "null" : line.trim();
++        } catch (Exception e) {
++            Ln.w("settings " + args[0] + ": " + e);
++            return "null";
++        }
++    }
++
++    private static void pinRefresh() {
++        if (pinHz <= 0 || origPeak != null) {
++            return;
++        }
++        origPeak = setting("get", "system", "peak_refresh_rate");
++        origMin = setting("get", "system", "min_refresh_rate");
++        setting("put", "system", "peak_refresh_rate", String.valueOf(pinHz));
++        setting("put", "system", "min_refresh_rate", String.valueOf(pinHz));
++        Ln.i("Phone panel pinned at " + pinHz + " Hz for the windows (was peak " + origPeak + ", min " + origMin + ")");
++    }
++
++    private static void restoreRefresh() {
++        if (origPeak == null) {
++            return;
++        }
++        if ("null".equals(origPeak)) {
++            setting("delete", "system", "peak_refresh_rate");
++        } else {
++            setting("put", "system", "peak_refresh_rate", origPeak);
++        }
++        if ("null".equals(origMin)) {
++            setting("delete", "system", "min_refresh_rate");
++        } else {
++            setting("put", "system", "min_refresh_rate", origMin);
++        }
++        Ln.i("Phone panel rate restored (peak " + origPeak + ", min " + origMin + ")");
++        origPeak = origMin = null;
++    }
++
++    private KeepAwake() {
++    }
++
++    @SuppressWarnings("deprecation")
++    public static synchronized void start() {
++        if (running) {
++            return;
++        }
++        running = true;
++        PowerManager pm = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
++        // ⚠ not KeyguardManager / PowerManager.isInteractive: on Android 17 their caches need ApplicationSharedMemory, which an
++        // app_process does not have ("not initialized") — the services themselves, through their binders
++        final Object wm;
++        final java.lang.reflect.Method locked;
++        try {
++            IBinder b = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "window");
++            wm = Class.forName("android.view.IWindowManager$Stub").getMethod("asInterface", IBinder.class).invoke(null, b);
++            locked = wm.getClass().getMethod("isKeyguardLocked");
++        } catch (Exception e) {
++            Ln.w("keep_awake: no window manager: " + e);
++            running = false;
++            return;
++        }
++        lock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "car_link:windows");
++        lock.acquire();
++        pinRefresh();
++        thread = new Thread(() -> {
++            boolean first = true;
++            boolean panelOff = false;
++            long userAt = 0; // the wearer's power press: the lock screen stays this long
++            while (running) {
++                long now = SystemClock.uptimeMillis();
++                if (!ServiceManager.getPowerManager().isScreenOn(0)) {
++                    Device.pressReleaseKeycode(KeyEvent.KEYCODE_WAKEUP, 0, Device.INJECT_MODE_ASYNC);
++                    panelOff = false;
++                    userAt = first ? 0 : now;
++                    Ln.i(first ? "Phone woken for the windows" : "Power pressed: the lock screen shows");
++                } else if (!isLocked(wm, locked)) {
++                    if (panelOff) {
++                        restoreBrightness();
++                        panelOff = false;
++                        Ln.i("Phone unlocked: its screen is lit again");
++                    }
++                } else if (now - userAt >= LOCK_SCREEN_MS) {
++                    if (dark() && !panelOff) {
++                        panelOff = true;
++                        Ln.i("Phone locked: its screen is dark (backlight off, still drawing)");
++                    }
++                }
++                first = false;
++                SystemClock.sleep(TICK_MS);
++            }
++            boolean stillLocked = isLocked(wm, locked);
++            if (panelOff) {
++                restoreBrightness();
++            }
++            if (lock.isHeld()) {
++                lock.release();
++            }
++            restoreRefresh();
++            if (stillLocked) {
++                Device.pressReleaseKeycode(KeyEvent.KEYCODE_SLEEP, 0, Device.INJECT_MODE_ASYNC);
++                Ln.i("Windows gone: the phone sleeps again");
++            }
++        }, "car_link-awake");
++        thread.start();
++        Ln.i("Keeping the phone awake for the windows (its panel off while locked)");
++    }
++
++    /** Display 0's backlight off; the panel stays powered (the hidden screens draw only then). */
++    private static boolean dark() {
++        return brightness(-1f);
++    }
++
++    /** The wearer's own brightness back (Settings' float value; the system re-applies it on its next change anyway). */
++    private static void restoreBrightness() {
++        float b = 0.5f;
++        try {
++            Process p = Runtime.getRuntime().exec(new String[] {"settings", "get", "system", "screen_brightness_float"});
++            String v = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream())).readLine();
++            if (v != null && !v.equals("null")) {
++                b = Float.parseFloat(v.trim());
++            }
++        } catch (Exception e) {
++            Ln.w("brightness setting: " + e);
++        }
++        brightness(b);
++    }
++
++    private static boolean brightness(float value) {
++        try {
++            long[] ids = com.genymobile.scrcpy.wrappers.DisplayControl.getPhysicalDisplayIds();
++            if (ids == null || ids.length == 0) {
++                return false;
++            }
++            IBinder t = com.genymobile.scrcpy.wrappers.DisplayControl.getPhysicalDisplayToken(ids[0]);
++            return (boolean) Class.forName("android.view.SurfaceControl").getMethod("setDisplayBrightness", IBinder.class, float.class)
++                    .invoke(null, t, value);
++        } catch (Exception e) {
++            Ln.w("brightness: " + e);
++            return false;
++        }
++    }
++
++    private static boolean isLocked(Object wm, java.lang.reflect.Method m) {
++        try {
++            return (boolean) m.invoke(wm);
++        } catch (Exception e) {
++            return true;
++        }
++    }
++
++    public static synchronized void stop() {
++        running = false;
++        if (thread != null) {
++            try {
++                thread.join(2000);
++            } catch (InterruptedException ignored) {
++                // exiting anyway
++            }
++        }
++    }
++}
+diff --git a/server/src/main/java/com/genymobile/scrcpy/Options.java b/server/src/main/java/com/genymobile/scrcpy/Options.java
+index 26a6ba9..e5ecf76 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/Options.java
++++ b/server/src/main/java/com/genymobile/scrcpy/Options.java
+@@ -67,6 +67,11 @@ public class Options {
+     private NewDisplay newDisplay;
+     private boolean vdDestroyContent = true;
+     private boolean vdSystemDecorations = true;
++    private float vdRefreshRate; // car_link: requested refresh rate of the new virtual display (0 = default)
++    private boolean keepAwake; // car_link: hold a screen wake lock while connected (the glasses' phone windows, 10-25)
++    private int paceFps; // car_link: frames to the encoder on our own clock at this rate (OpenGLRunner), 0 = as composed
++    private int vdmAssociation; // car_link: the new display on a VIRTUAL DEVICE of this CDM association (its own power group)
++    private int flexDpHeight; // car_link: on flex resize, scale dpi so the display stays this many dp tall (0 = keep dpi)
+     private boolean flexDisplay;
+ 
+     private boolean keepActive;
+@@ -267,6 +272,26 @@ public class Options {
+         return vdSystemDecorations;
+     }
+ 
++    public float getVdRefreshRate() {
++        return vdRefreshRate;
++    }
++
++    public boolean getKeepAwake() {
++        return keepAwake;
++    }
++
++    public int getPaceFps() {
++        return paceFps;
++    }
++
++    public int getVdmAssociation() {
++        return vdmAssociation;
++    }
++
++    public int getFlexDpHeight() {
++        return flexDpHeight;
++    }
++
+     public boolean getKeepActive() {
+         return keepActive;
+     }
+@@ -530,6 +555,21 @@ public class Options {
+                 case "vd_system_decorations":
+                     options.vdSystemDecorations = Boolean.parseBoolean(value);
+                     break;
++                case "vd_refresh_rate":
++                    options.vdRefreshRate = Float.parseFloat(value);
++                    break;
++                case "pace_fps":
++                    options.paceFps = Integer.parseInt(value);
++                    break;
++                case "vdm":
++                    options.vdmAssociation = Integer.parseInt(value);
++                    break;
++                case "keep_awake":
++                    options.keepAwake = Boolean.parseBoolean(value);
++                    break;
++                case "flex_dp_height":
++                    options.flexDpHeight = Integer.parseInt(value);
++                    break;
+                 case "flex_display":
+                     options.flexDisplay = Boolean.parseBoolean(value);
+                     break;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/Server.java b/server/src/main/java/com/genymobile/scrcpy/Server.java
+index d7d1a76..6b2ba44 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/Server.java
++++ b/server/src/main/java/com/genymobile/scrcpy/Server.java
+@@ -103,6 +103,9 @@ public final class Server {
+         List<AsyncProcessor> asyncProcessors = new ArrayList<>();
+ 
+         DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte);
++        if (options.getKeepAwake()) {
++            KeepAwake.start(); // car_link: the phone's power while the glasses' windows are open
++        }
+         try {
+             if (options.getSendDeviceMeta()) {
+                 connection.sendDeviceMeta(Device.getDeviceName());
+@@ -168,6 +171,7 @@ public final class Server {
+ 
+             Looper.loop(); // interrupted by the Completion implementation
+         } finally {
++            KeepAwake.stop(); // car_link: keep_awake
+             if (cleanUp != null) {
+                 cleanUp.interrupt();
+             }
+@@ -238,6 +242,10 @@ public final class Server {
+         prepareMainLooper();
+ 
+         Options options = Options.parse(args);
++        com.genymobile.scrcpy.wrappers.DisplayManager.setRequestedRefreshRate(options.getVdRefreshRate());
++        KeepAwake.setPinnedRefreshRate(options.getVdRefreshRate()); // car_link 10-26: the panel at the glasses' rate while awake for them
++        com.genymobile.scrcpy.wrappers.DisplayManager.setVdmAssociation(options.getVdmAssociation());
++        com.genymobile.scrcpy.opengl.OpenGLRunner.setPaceFps(options.getPaceFps());
+ 
+         Ln.disableSystemStreams();
+         Ln.initLogLevel(options.getLogLevel());
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+index 777873b..e0aa47a 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -30,6 +30,9 @@ public final class ControlMessage {
+     public static final int TYPE_CAMERA_ZOOM_OUT = 20;
+     public static final int TYPE_RESIZE_DISPLAY = 21;
+     public static final int TYPE_SCAN_FILE = 22;
++    public static final int TYPE_RESIZE_DISPLAY_DPI = 30; // car_link: resize + the dpi the client chose
++    public static final int TYPE_CLIENT_CAPS = 31; // car_link: fps, bitrate and stripes the client's display and decoder take
++    public static final int TYPE_VIDEO_PAUSE = 32; // car_link: [u8 paused] the glasses froze the window — no picture, the app runs on
+ 
+     public static final long SEQUENCE_INVALID = 0;
+ 
+@@ -38,6 +41,8 @@ public final class ControlMessage {
+     public static final int COPY_KEY_CUT = 2;
+ 
+     private int type;
++    private int dpi; // car_link
++    private int fps, bitrateKbps, bands; // car_link: bands = horizontal stripes, one stream each (decoder size limit)
+     private String text;
+     private int metaState; // KeyEvent.META_*
+     private int action; // KeyEvent.ACTION_* or MotionEvent.ACTION_*
+@@ -127,6 +132,13 @@ public final class ControlMessage {
+         return msg;
+     }
+ 
++    public static ControlMessage createVideoPause(boolean paused) { // car_link
++        ControlMessage msg = new ControlMessage();
++        msg.type = TYPE_VIDEO_PAUSE;
++        msg.on = paused;
++        return msg;
++    }
++
+     public static ControlMessage createSetDisplayPower(boolean on) {
+         ControlMessage msg = new ControlMessage();
+         msg.type = TYPE_SET_DISPLAY_POWER;
+@@ -188,6 +200,38 @@ public final class ControlMessage {
+         return msg;
+     }
+ 
++    public static ControlMessage createResizeDisplayDpi(int width, int height, int dpi) { // car_link
++        ControlMessage msg = createResizeDisplay(width, height);
++        msg.type = TYPE_RESIZE_DISPLAY_DPI;
++        msg.dpi = dpi;
++        return msg;
++    }
++
++    public int getDpi() {
++        return dpi;
++    }
++
++    public static ControlMessage createClientCaps(int fps, int bitrateKbps, int bands) { // car_link
++        ControlMessage msg = new ControlMessage();
++        msg.type = TYPE_CLIENT_CAPS;
++        msg.fps = fps;
++        msg.bitrateKbps = bitrateKbps;
++        msg.bands = bands;
++        return msg;
++    }
++
++    public int getBands() {
++        return bands;
++    }
++
++    public int getFps() {
++        return fps;
++    }
++
++    public int getBitrateKbps() {
++        return bitrateKbps;
++    }
++
+     public static ControlMessage createScanFile(String path) {
+         ControlMessage msg = new ControlMessage();
+         msg.type = TYPE_SCAN_FILE;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+index b2591d6..752c917 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -64,6 +64,12 @@ public class ControlMessageReader {
+                 return parseResizeDisplay();
+             case ControlMessage.TYPE_SCAN_FILE:
+                 return parseScanFile();
++            case ControlMessage.TYPE_CLIENT_CAPS: // car_link
++                return ControlMessage.createClientCaps(dis.readUnsignedShort(), dis.readInt(), dis.readUnsignedByte());
++            case ControlMessage.TYPE_VIDEO_PAUSE: // car_link
++                return ControlMessage.createVideoPause(dis.readUnsignedByte() != 0);
++            case ControlMessage.TYPE_RESIZE_DISPLAY_DPI: // car_link
++                return ControlMessage.createResizeDisplayDpi(dis.readUnsignedShort(), dis.readUnsignedShort(), dis.readUnsignedShort());
+             default:
+                 throw new ControlProtocolException("Unknown event type: " + type);
+         }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+index 55d6e11..4ced8c8 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -283,6 +283,14 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+                 Ln.e("Controller error", e);
+             } finally {
+                 Ln.d("Controller stopped");
++                // car_link (2026-10-25, Zero phone windows): the app lives as long as its window — closed on the glasses =
++                // the session ends = the app stops (YouTube went on playing in the background after its screen was gone,
++                // and the playback capture kept sending its sound to the glasses)
++                String pkg = startedPackage;
++                if (pkg != null) {
++                    Ln.i("Window closed: stopping " + pkg);
++                    try { ServiceManager.getActivityManager().forceStopPackage(pkg); } catch (Throwable t) { Ln.w("force-stop " + pkg + ": " + t); }
++                }
+                 if (uhidManager != null) {
+                     uhidManager.closeAll();
+                 }
+@@ -413,6 +421,20 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+                 case ControlMessage.TYPE_RESIZE_DISPLAY:
+                     resizeDisplay(msg.getWidth(), msg.getHeight());
+                     return true;
++                case ControlMessage.TYPE_CLIENT_CAPS: // car_link: Dash's business, the stock server ignores it
++                    return true;
++                case ControlMessage.TYPE_RESIZE_DISPLAY_DPI: // car_link
++                    ((NewDisplayCapture) surfaceCapture).requestResize(msg.getWidth(), msg.getHeight(), msg.getDpi());
++                    return true;
++                case ControlMessage.TYPE_VIDEO_PAUSE: // car_link: frozen = the hidden screen draws nowhere; thawed = a fresh capture
++                    // ⛔ may come before the capture exists (the glasses re-send it on reconnect, 10-25: a null cast here ended
++                    // the session — "control: Broken pipe", the window stuck at 1600x900): remembered, applied at start
++                    NewDisplayCapture.setPicturePaused(msg.getOn());
++                    if (surfaceCapture instanceof NewDisplayCapture) {
++                        if (msg.getOn()) ((NewDisplayCapture) surfaceCapture).pausePicture();
++                        else resetVideo();   // the encoder restarts → start(surface) re-attaches the display, key frame first
++                    }
++                    return true;
+                 case ControlMessage.TYPE_SCAN_FILE:
+                     scanFile(msg.getText());
+                     return true;
+@@ -812,8 +834,12 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+ 
+         Ln.i("Starting app \"" + app.getName() + "\" [" + app.getPackageName() + "] on display " + startAppDisplayId + "...");
+         Device.startApp(app.getPackageName(), startAppDisplayId, forceStopBeforeStart);
++        startedPackage = app.getPackageName();
+     }
+ 
++    /** car_link: the app this session started (stopped when the session ends). */
++    private volatile String startedPackage;
++
+     private int getStartAppDisplayId() {
+         if (displayId != Device.DISPLAY_ID_NONE) {
+             return displayId;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/device/Device.java b/server/src/main/java/com/genymobile/scrcpy/device/Device.java
+index 615675a..eefca90 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/device/Device.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/Device.java
+@@ -295,8 +295,44 @@ public final class Device {
+         return result;
+     }
+ 
++    /*
++     * car_link ⭐ 10-26 THE STALLS WITH THE PHONE ASLEEP (zero_dash HANDOFF_2026-10-26 §10, the glasses' phone windows alike): with
++     * the panel off apps tick from SurfaceFlinger's ~62.5 Hz software timer, but SurfaceFlinger still throttles each app to its
++     * own frame-rate vote against the panel's 120 Hz grid (Maps votes 60 → every 2nd tick, "isVsyncValid uid … divisor 2"); the
++     * timer drifts out of that grid and the app's ticks are refused until kEnoughFramesToBreakPhase re-syncs: ~100 ms stalls
++     * 2–3×/s (Maps ~46 fps). Fix: SurfaceFlinger's backdoor code 1039 (uid, Hz; shell may call it) set to 1000 Hz for every
++     * app started on the virtual device — never a fraction of a panel rate → divisor 0/1 → every tick passes, and the app is
++     * told the normal frame interval (Scheduler::getVsyncPeriod). A detached watcher clears it (0 = the app's own vote again)
++     * once this process is gone, however it ends.
++     */
++    private static final java.util.Set<Integer> UNTHROTTLED = new java.util.HashSet<>();
++
++    private static synchronized void unthrottle(PackageManager pm, String packageName) {
++        int uid;
++        try {
++            uid = pm.getApplicationInfo(packageName, 0).uid;
++        } catch (PackageManager.NameNotFoundException e) {
++            return;
++        }
++        if (!UNTHROTTLED.add(uid)) {
++            return;
++        }
++        int me = android.os.Process.myPid();
++        try {
++            Runtime.getRuntime().exec(new String[] {"service", "call", "SurfaceFlinger", "1039", "i32", String.valueOf(uid), "f", "1000"}).waitFor();
++            Runtime.getRuntime().exec(new String[] {"sh", "-c", "nohup sh -c 'while [ -d /proc/" + me + " ]; do sleep 2; done; "
++                    + "service call SurfaceFlinger 1039 i32 " + uid + " f 0' >/dev/null 2>&1 &"});
++            Ln.i(packageName + " (uid " + uid + "): no frame-rate throttle on the virtual device");
++        } catch (Exception e) {
++            Ln.w("frame-rate override for " + packageName + ": " + e);
++        }
++    }
++
+     public static void startApp(String packageName, int displayId, boolean forceStop) {
+         PackageManager pm = FakeContext.get().getPackageManager();
++        if (com.genymobile.scrcpy.wrappers.DisplayManager.onVirtualDevice()) {
++            unthrottle(pm, packageName);
++        }
+ 
+         Intent launchIntent = getLaunchIntent(pm, packageName);
+         if (launchIntent == null) {
+diff --git a/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java b/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
+index 232f68d..8a3d5ba 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
++++ b/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
+@@ -37,6 +37,45 @@ public final class OpenGLRunner {
+ 
+     private boolean stopped;
+ 
++    /*
++     * car_link (2026-10-25, Zero glasses — the Sunshine half): FRAMES ON OUR OWN CLOCK. pace_fps=<hz>: an app frame only marks
++     * the picture new; a fixed clock at <hz> takes the newest picture on each tick and gives it to the encoder STAMPED WITH
++     * THE TICK (exact 1/hz steps), nothing when nothing changed. Without it frames left when the phone composed them — 144 Hz
++     * awake, 60 Hz asleep (synthetic vsync), bunched — and the glasses latched them 1/2/3 vsyncs apart (measured, 10-25).
++     */
++    private static volatile int paceFps;
++    private boolean framePending;
++    private long nextTickNs;
++
++    public static void setPaceFps(int fps) {
++        paceFps = fps;
++    }
++
++    public static int getPaceFps() {
++        return paceFps;
++    }
++
++    private final Runnable tick = new Runnable() {
++        @Override
++        public void run() {
++            if (stopped) {
++                return;
++            }
++            long period = 1_000_000_000L / paceFps;
++            long now = System.nanoTime();
++            if (framePending) {
++                framePending = false;
++                renderAt(lastOutputSize, nextTickNs);
++            }
++            nextTickNs += period;
++            if (nextTickNs < now) {
++                nextTickNs = now - (now - nextTickNs) % period + period; // late (the thread slept): back on the grid
++            }
++            handler.postAtTime(this, android.os.SystemClock.uptimeMillis() + (nextTickNs - System.nanoTime()) / 1_000_000L);
++        }
++    };
++    private Size lastOutputSize;
++
+     public OpenGLRunner(OpenGLFilter filter, float[] overrideTransformMatrix) {
+         this.filter = filter;
+         this.overrideTransformMatrix = overrideTransformMatrix;
+@@ -167,6 +206,14 @@ public final class OpenGLRunner {
+ 
+         filter.init();
+ 
++        lastOutputSize = outputSize;
++        if (paceFps > 0) {
++            surfaceTexture.setOnFrameAvailableListener(surfaceTexture -> framePending = true, handler);
++            nextTickNs = System.nanoTime();
++            handler.post(tick);
++            return;
++        }
++
+         surfaceTexture.setOnFrameAvailableListener(surfaceTexture -> {
+             if (stopped) {
+                 // Make sure to never render after resources have been released
+@@ -178,6 +225,11 @@ public final class OpenGLRunner {
+     }
+ 
+     private void render(Size outputSize) {
++        renderAt(outputSize, -1);
++    }
++
++    /** One frame to the encoder; stamped {@code tickNs} (paced) or with the input frame's own time (-1). */
++    private void renderAt(Size outputSize, long tickNs) {
+         GLES20.glViewport(0, 0, outputSize.getWidth(), outputSize.getHeight());
+         GLUtils.checkGlError();
+ 
+@@ -193,7 +245,7 @@ public final class OpenGLRunner {
+ 
+         filter.draw(textureId, matrix);
+ 
+-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, surfaceTexture.getTimestamp());
++        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, tickNs >= 0 ? tickNs : surfaceTexture.getTimestamp());
+         EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+     }
+ 
+@@ -202,6 +254,7 @@ public final class OpenGLRunner {
+ 
+         handler.post(() -> {
+             stopped = true;
++            handler.removeCallbacks(tick);
+             surfaceTexture.setOnFrameAvailableListener(null, handler);
+ 
+             filter.release();
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java b/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
+index 5ed4c73..c2752da 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
+@@ -1,5 +1,6 @@
+ package com.genymobile.scrcpy.video;
+ 
++
+ import com.genymobile.scrcpy.AndroidVersions;
+ import com.genymobile.scrcpy.Options;
+ import com.genymobile.scrcpy.control.PositionMapper;
+@@ -61,6 +62,7 @@ public class NewDisplayCapture extends SurfaceCapture {
+     private final boolean vdDestroyContent;
+     private final boolean vdSystemDecorations;
+     private final boolean flexDisplay;
++    private final int flexDpHeight; // car_link
+ 
+     private VideoConstraints videoConstraints;
+ 
+@@ -88,6 +90,7 @@ public class NewDisplayCapture extends SurfaceCapture {
+         this.vdDestroyContent = options.getVDDestroyContent();
+         this.vdSystemDecorations = options.getVDSystemDecorations();
+         this.flexDisplay = options.getFlexDisplay();
++        this.flexDpHeight = options.getFlexDpHeight();
+     }
+ 
+     @Override
+@@ -265,9 +268,9 @@ public class NewDisplayCapture extends SurfaceCapture {
+ 
+     @Override
+     public void start(Surface surface) throws IOException {
+-        if (displayTransform != null) {
++        if (displayTransform != null || OpenGLRunner.getPaceFps() > 0) { // car_link: pace_fps runs the GL stage (its clock) always
+             assert glRunner == null;
+-            OpenGLFilter glFilter = new AffineOpenGLFilter(displayTransform);
++            OpenGLFilter glFilter = new AffineOpenGLFilter(displayTransform != null ? displayTransform : AffineMatrix.IDENTITY);
+             glRunner = new OpenGLRunner(glFilter);
+             surface = glRunner.start(physicalSize, videoSize, surface);
+         }
+@@ -278,12 +281,35 @@ public class NewDisplayCapture extends SurfaceCapture {
+             virtualDisplay.setSurface(surface);
+         }
+ 
++        if (picturePaused && virtualDisplay != null) {
++            virtualDisplay.setSurface(null); // car_link: the window is frozen on the glasses — the display exists, draws nowhere
++            Ln.i("Picture paused from the start (window frozen on the glasses)");
++        }
++
+         if (vdListener != null) {
+             PositionMapper positionMapper = PositionMapper.create(videoSize, eventTransform, displaySize);
+             vdListener.onNewVirtualDisplay(virtualDisplay.getDisplay().getDisplayId(), positionMapper);
+         }
+     }
+ 
++    /**
++     * car_link (2026-10-25, Zero glasses): the window is frozen on the glasses — the hidden screen draws into nothing (no
++     * frames, no encoding, no Wi-Fi), the app keeps running (its sound goes on through the audio server). Undone by a capture
++     * reset: start(surface) gives the display its surface back.
++     */
++    private static volatile boolean picturePaused;
++
++    public static void setPicturePaused(boolean paused) {
++        picturePaused = paused;
++    }
++
++    public synchronized void pausePicture() {
++        if (virtualDisplay != null) {
++            virtualDisplay.setSurface(null);
++            Ln.i("Picture paused (window frozen on the glasses)");
++        }
++    }
++
+     @Override
+     public void stop() {
+         if (glRunner != null) {
+@@ -326,6 +352,17 @@ public class NewDisplayCapture extends SurfaceCapture {
+         return initialDpi * num / den;
+     }
+ 
++    // car_link: the client picks the density (its own pixels per dp); kept with the height it was
++    // meant for, so a size the constraints changed still gets the same layout in dp
++    private volatile int clientDpi;
++    private volatile int clientDpiHeight;
++
++    public void requestResize(int width, int height, int dpi) {
++        clientDpiHeight = height;
++        clientDpi = dpi;
++        requestResize(width, height);
++    }
++
+     public void requestResize(int width, int height) {
+         if (!flexDisplay) {
+             throw new IllegalStateException("Cannot resize a non-flex display");
+@@ -368,6 +405,12 @@ public class NewDisplayCapture extends SurfaceCapture {
+ 
+             // Although the display size (as detected by the DisplayMonitor) is rotated, the virtual display itself is not
+             Size vdSize = (displayRotation % 2) == 0 ? size : size.rotate();
++            if (clientDpi > 0) {
++                dpi = Math.max(80, Math.round((float) clientDpi * vdSize.getHeight() / clientDpiHeight));
++            } else if (flexDpHeight > 0) {
++                // car_link: same layout in dp at any pixel size: more pixels = sharper, not smaller
++                dpi = Math.max(80, Math.round(160f * vdSize.getHeight() / flexDpHeight));
++            }
+             virtualDisplay.resize(vdSize.getWidth(), vdSize.getHeight(), dpi);
+         }
+     }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java b/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
+index 1be04c3..6f6eb59 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
++++ b/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
+@@ -11,6 +11,7 @@ import android.annotation.SuppressLint;
+ import android.annotation.TargetApi;
+ import android.content.Context;
+ import android.hardware.display.VirtualDisplay;
++import android.os.Build;
+ import android.os.Handler;
+ import android.view.Display;
+ import android.view.Surface;
+@@ -173,11 +174,119 @@ public final class DisplayManager {
+         return (VirtualDisplay) method.invoke(null, name, width, height, displayIdToMirror, surface);
+     }
+ 
++    // car_link: virtual displays default to 60 Hz; on Android 14+ ask for more (e.g. 120) so
++    // input → app frame → composition runs on a faster vsync (lower touch latency)
++    private static float requestedRefreshRate;
++
++    public static void setRequestedRefreshRate(float fps) {
++        requestedRefreshRate = fps;
++    }
++
++    /*
++     * car_link (2026-10-25, Zero glasses): THE GLASSES' OWN SPACE ON THE PHONE. With vdm=<CDM association> the new display is
++     * made on a VIRTUAL DEVICE (VirtualDeviceManager, what Android uses for app streaming / XR glasses; uid shell holds
++     * CREATE_VIRTUAL_DEVICE): its displays sit in the device's OWN power group — measured on the POCO (Android 17): the phone
++     * locked and dozing (group 0), the device's display (group 1) drew on. A plain virtual display, even with
++     * OWN_DISPLAY_GROUP, stayed in group 0 and stopped a second after the power button — why keep_awake existed.
++     * ⚠ NOT OWN_DISPLAY_GROUP on it (then it lands in group 0 again) and not PUBLIC/PRESENTATION. The device is woken
++     * (wakeUp) after each display; it goes with this process (binder death closes it).
++     * ⚠ With the phone's panel off SurfaceFlinger ticks from its 60 Hz synthetic vsync: 60 fps while locked.
++     */
++    private static int vdmAssociation;
++    private static Object virtualDevice;
++
++    public static void setVdmAssociation(int association) {
++        vdmAssociation = association;
++    }
++
++    /** Whether new displays go on the virtual device (Device.startApp then lifts the app's frame-rate throttle). */
++    public static boolean onVirtualDevice() {
++        return vdmAssociation > 0;
++    }
++
++    private static final int FLAG_PUBLIC = 1, FLAG_PRESENTATION = 1 << 1, FLAG_OWN_DISPLAY_GROUP = 1 << 11, FLAG_DEVICE_DISPLAY_GROUP = 1 << 15;
++
++    private static Method method(Object o, String name, int arity) throws NoSuchMethodException {
++        for (Method m : o.getClass().getMethods()) {
++            if (m.getName().equals(name) && m.getParameterCount() == arity) {
++                return m;
++            }
++        }
++        throw new NoSuchMethodException(name);
++    }
++
++    private static synchronized Object virtualDevice() throws Exception {
++        if (virtualDevice != null) {
++            return virtualDevice;
++        }
++        // getSystemService hands out a manager without a context in app_process: built from the binder with ours
++        android.os.IBinder binder = (android.os.IBinder) Class.forName("android.os.ServiceManager")
++                .getMethod("getService", String.class).invoke(null, "virtualdevice");
++        Object service = Class.forName("android.companion.virtual.IVirtualDeviceManager$Stub")
++                .getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
++        Constructor<?> vdmCtor = Class.forName("android.companion.virtual.VirtualDeviceManager")
++                .getDeclaredConstructor(Class.forName("android.companion.virtual.IVirtualDeviceManager"), Context.class);
++        vdmCtor.setAccessible(true);
++        Object vdm = vdmCtor.newInstance(service, FakeContext.get());
++        Class<?> pb = Class.forName("android.companion.virtual.VirtualDeviceParams$Builder");
++        Object b = pb.getConstructor().newInstance();
++        pb.getMethod("setLockState", int.class).invoke(b, 1); // LOCK_STATE_ALWAYS_UNLOCKED: apart from the phone's lock
++        try {
++            pb.getMethod("setName", String.class).invoke(b, "Zero glasses");
++        } catch (NoSuchMethodException ignored) {
++            // older platforms: unnamed
++        }
++        Object params = pb.getMethod("build").invoke(b);
++        virtualDevice = method(vdm, "createVirtualDevice", 2).invoke(vdm, vdmAssociation, params);
++        Ln.i("Virtual device \"Zero glasses\" created (association " + vdmAssociation + ")");
++        return virtualDevice;
++    }
++
++    private static VirtualDisplay createOnVirtualDevice(String name, int width, int height, int dpi, Surface surface, int flags) throws Exception {
++        Object device = virtualDevice();
++        flags &= ~(FLAG_PUBLIC | FLAG_PRESENTATION | FLAG_OWN_DISPLAY_GROUP | FLAG_DEVICE_DISPLAY_GROUP);
++        // ⭐ 10-26 NO requested refresh rate here (vd_refresh_rate is ignored on the virtual device): SurfaceFlinger composites a
++        // virtual display that has one only on ticks "in phase" with it, and with the phone's panel off the ticks come from its
++        // ~62.5 Hz software timer, which drifts against the panel's 120 Hz grid — Maps 61 fps → ~35 reached the consumer
++        // (Pixel 7 Pro, perfetto; zero_dash HANDOFF_2026-10-26 §10). Without a request: every tick (72–74/s reached Dash).
++        android.hardware.display.VirtualDisplayConfig.Builder cb =
++                new android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, dpi).setSurface(surface).setFlags(flags);
++        java.util.concurrent.Executor direct = Runnable::run;
++        VirtualDisplay vd = (VirtualDisplay) method(device, "createVirtualDisplay", 3).invoke(device, cb.build(), direct, null);
++        method(device, "wakeUp", 0).invoke(device);
++        Ln.i("Display on the virtual device (its own power group), woken");
++        return vd;
++    }
++
+     public VirtualDisplay createNewVirtualDisplay(String name, int width, int height, int dpi, Surface surface, int flags) throws Exception {
+         Constructor<android.hardware.display.DisplayManager> ctor = android.hardware.display.DisplayManager.class.getDeclaredConstructor(
+                 Context.class);
+         ctor.setAccessible(true);
++        if (vdmAssociation > 0) {
++            try {
++                return createOnVirtualDevice(name, width, height, dpi, surface, flags);
++            } catch (Throwable t) {
++                Ln.w("Could not use the virtual device, a plain virtual display: " + t + (t.getCause() != null ? " / " + t.getCause() : ""));
++            }
++        }
+         android.hardware.display.DisplayManager dm = ctor.newInstance(FakeContext.get());
++        if (requestedRefreshRate > 0 && Build.VERSION.SDK_INT >= AndroidVersions.API_34_ANDROID_14) {
++            try {
++                android.hardware.display.VirtualDisplayConfig config =
++                        new android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, dpi)
++                                .setSurface(surface)
++                                .setFlags(flags)
++                                .setRequestedRefreshRate(requestedRefreshRate)
++                                .build();
++                Method m = android.hardware.display.DisplayManager.class.getMethod("createVirtualDisplay",
++                        android.hardware.display.VirtualDisplayConfig.class);
++                VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, config);
++                Ln.i("Virtual display requested at " + requestedRefreshRate + " Hz");
++                return vd;
++            } catch (ReflectiveOperationException | RuntimeException e) {
++                Ln.w("Could not request " + requestedRefreshRate + " Hz, using the default rate: " + e);
++            }
++        }
+         return dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
+     }
+ 

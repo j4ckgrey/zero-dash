@@ -1,0 +1,16 @@
+# dependencies and local tools
+bridge/node_modules/
+# scrcpy: the repo keeps our patch (server/scrcpy-patches), server/fetch_scrcpy.sh makes the tree
+server/scrcpy-src/
+server/scrcpy-server-v5.0.1
+# build outputs (server/build_apps.sh, server/BUILD.md, phone_app/build.sh, server/probe/apk/build.sh)
+*.jar
+*.dex
+*.apk
+*.idsig
+server/apps/out/
+server/relay/out/
+# logs
+*.log
+# release signing keys (main copy in ~/.zero-keys)
+keys/

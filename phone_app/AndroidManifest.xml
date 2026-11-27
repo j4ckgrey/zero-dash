@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- zero_dash phone app (first piece): reads the music apps for the car screen.
+     MediaService answers Dash (the phone-side compositor) on localabstract:zero_dash_media. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.j4ckgrey.zerodash" android:versionCode="3" android:versionName="1.0.2">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- the service runs while the phone is in the pocket: weather needs location from the background -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <queries>
+        <intent><action android:name="android.media.browse.MediaBrowserService" /></intent>
+        <!-- the editor lists the car apps for the panes: launchable apps and Car App Library services -->
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+        <intent><action android:name="androidx.car.app.CarAppService" /></intent>
+    </queries>
+    <application android:label="Zero Dash" android:icon="@mipmap/ic_launcher">
+        <activity android:name=".DashboardActivity" android:exported="true" android:label="Zero Dash"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- this phone / tablet as the car screen: Dash draws into its surface (ScreenProvider hands it over, uid shell only) -->
+        <activity android:name=".CarScreenActivity" android:exported="false" android:label="Zero Dash"
+            android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <provider android:name=".ScreenProvider" android:authorities="com.j4ckgrey.zerodash.screen" android:exported="true" />
+        <service android:name=".MediaService" android:exported="true" android:foregroundServiceType="mediaPlayback" />
+        <service android:name=".Listener" android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+        </service>
+    </application>
+</manifest>

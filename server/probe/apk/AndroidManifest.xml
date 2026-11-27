@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- car_link probe app: what a real (third-party) car player can read from the music apps -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.j4ckgrey.zerodash.probe">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <queries>
+        <intent><action android:name="android.media.browse.MediaBrowserService" /></intent>
+    </queries>
+    <application android:label="zero_dash probe">
+        <activity android:name=".ProbeActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service android:name=".Listener" android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+        </service>
+    </application>
+</manifest>
