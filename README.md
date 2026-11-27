@@ -8,7 +8,7 @@ Android phone drives any car screen**, using only public Android interfaces and 
 Auto on the phone, no certificates from certified head units.
 
 > Status: **working prototype** (2026). The phone side composes the car screen and streams it to a browser or to an
-> Android head unit; touches go back. Setup still needs `adb` from a PC. See the roadmap below.
+> Android head unit; touches go back. Setup still needs `adb` from a PC; a mode without developer options is planned.
 
 ## How it works
 
@@ -58,7 +58,9 @@ The build scripts sign with your own key (`STORE_FILE`, `KEY_ALIAS`, `STORE_PASS
 ## Roadmap
 
 1. Public repository, documented open protocol, contribution guide.
-2. Phone setup without a PC (wireless debugging pairing in the app); head-unit and browser receivers.
+2. Two setup modes, both without a PC: **developer mode** (wireless debugging paired in the app; apps on hidden
+   screens, the phone can sleep) and **standard mode** for everyone (Android's screen cast, touch through an
+   accessibility service, black-screen toggle on the phone). Head-unit and browser receivers.
 3. Music from any media app, messages read aloud with voice reply, internet radio.
 4. Self-hostable maps service (OpenStreetMap + Overture data, vector tiles, Valhalla routing, Photon search) as Docker images.
 5. Navigation app with voice guidance and offline regions.
